@@ -8,19 +8,23 @@
 
 import UIKit
 import AudioKit
+import AVFoundation
 
 class ViewController: UIViewController {
-  
+
   @IBOutlet weak var frequencyLabel: UILabel!
   @IBOutlet weak var amplitudeLabel: UILabel!
   @IBOutlet weak var noteNameWithSharpsLabel: UILabel!
   @IBOutlet weak var noteNameWithFlatsLabel: UILabel!
   @IBOutlet var audioInputPlot: EZAudioPlot!
   @IBOutlet weak var label: UILabel!
-  
+
   var mic: AKMicrophone!
   var tracker: AKFrequencyTracker!
   var silence: AKBooster!
+
+  // MARK: - Timer Management
+  private var updateTimer: Timer?
   
   let noteFrequencies = [16.3516, 17.3239, 18.3540, 19.4454, 20.6017, 21.8268, 23.1247, 24.4997, 25.9565, 27.5000, 29.1352, 30.8677]
   let noteNamesWithSharps = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"]
@@ -44,84 +48,173 @@ class ViewController: UIViewController {
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    // Do any additional setup after loading the view, typically from a nib.
-    
-    AKSettings.audioInputEnabled = true
-    mic = AKMicrophone()
-    tracker = AKFrequencyTracker(mic)
-    silence = AKBooster(tracker, gain: 0)
+
+    requestMicrophonePermission()
+  }
+
+  // MARK: - Microphone Permission
+
+  private func requestMicrophonePermission() {
+    AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+      DispatchQueue.main.async {
+        if granted {
+          self?.setupAudioKit()
+        } else {
+          self?.showMicrophonePermissionAlert()
+        }
+      }
+    }
+  }
+
+  private func showMicrophonePermissionAlert() {
+    let alert = UIAlertController(
+      title: "Microphone Access Required",
+      message: "Please enable microphone access in Settings to use this app.",
+      preferredStyle: .alert
+    )
+    alert.addAction(UIAlertAction(title: "Open Settings", style: .default) { _ in
+      if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+        UIApplication.shared.open(settingsURL)
+      }
+    })
+    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+    present(alert, animated: true)
+  }
+
+  private func setupAudioKit() {
+    do {
+      AKSettings.audioInputEnabled = true
+      mic = AKMicrophone()
+      tracker = AKFrequencyTracker(mic)
+      silence = AKBooster(tracker, gain: 0)
+    } catch {
+      print("AudioKit setup failed: \(error.localizedDescription)")
+      showAudioSetupErrorAlert()
+    }
+  }
+
+  private func showAudioSetupErrorAlert() {
+    let alert = UIAlertController(
+      title: "Audio Setup Failed",
+      message: "Unable to initialize audio. Please restart the app.",
+      preferredStyle: .alert
+    )
+    alert.addAction(UIAlertAction(title: "OK", style: .default))
+    present(alert, animated: true)
   }
   
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
-    
-    AudioKit.output = silence
-    AudioKit.start()
-    setupMicPlot()
-    Timer.scheduledTimer(timeInterval: 0.1,
-                         target: self,
-                         selector: #selector(ViewController.updateUI),
-                         userInfo: nil,
-                         repeats: true)
-  }
-  
-  func updateUI() {
-    if tracker.amplitude > 0.1 {
-      frequencyLabel.text = String(format: "%0.2fHz", tracker.frequency)
-      
-      var frequency = Float(tracker.frequency)
-      while frequency > Float(noteFrequencies[noteFrequencies.count - 1]) {
-        frequency /= 2.0
-      }
-      while frequency < Float(noteFrequencies[0]) {
-        frequency *= 2.0
-      }
-      
-      var minDistance: Float = 10_000.0
-      var index = 0
-      
-      for i in 0..<noteFrequencies.count {
-        let distance = fabsf(Float(noteFrequencies[i]) - frequency)
-        if distance < minDistance {
-          index = i
-          minDistance = distance
-        }
-      }
-      if index == noteFrequencies.count - 1 {
-        let distance = fabsf(Float(noteFrequencies[0]) - frequency / 2.0)
-        if distance < minDistance {
-          frequency /= 2.0
-          index = 0
-          minDistance = distance
-        }
-      }
-      let octave = Int(log2f(Float(tracker.frequency) / frequency))
-      noteNameWithSharpsLabel.text = "\(noteNamesWithSharps[index])\(octave)"
-      noteNameWithFlatsLabel.text = "\(noteNamesWithFlats[index])\(octave)"
-      totalQuantity += 1
-      if quantityPerNotes[noteNamesWithSharps[index]] == nil {
-        quantityPerNotes[noteNamesWithSharps[index]] = 1
-      } else {
-        quantityPerNotes[noteNamesWithSharps[index]]! += 1
-      }
-      if totalQuantity % 100 == 0 {
-        print(quantityPerNotes)
-        determineType()
-      }
-    }
-    amplitudeLabel.text = String(format: "%0.2f", tracker.amplitude)
+
+    startAudioProcessing()
   }
 
-  override func didReceiveMemoryWarning() {
-    super.didReceiveMemoryWarning()
-    // Dispose of any resources that can be recreated.
+  override func viewWillDisappear(_ animated: Bool) {
+    super.viewWillDisappear(animated)
+
+    stopAudioProcessing()
   }
+
+  // MARK: - Audio Processing Lifecycle
+
+  private func startAudioProcessing() {
+    guard mic != nil else { return }
+
+    do {
+      AudioKit.output = silence
+      try AudioKit.start()
+      setupMicPlot()
+      startUpdateTimer()
+    } catch {
+      print("AudioKit failed to start: \(error.localizedDescription)")
+    }
+  }
+
+  private func stopAudioProcessing() {
+    updateTimer?.invalidate()
+    updateTimer = nil
+
+    do {
+      try AudioKit.stop()
+    } catch {
+      print("AudioKit failed to stop: \(error.localizedDescription)")
+    }
+  }
+
+  private func startUpdateTimer() {
+    updateTimer = Timer.scheduledTimer(
+      timeInterval: 0.1,
+      target: self,
+      selector: #selector(ViewController.updateUI),
+      userInfo: nil,
+      repeats: true
+    )
+  }
+  
+  @objc func updateUI() {
+    guard let tracker = tracker else { return }
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+
+      let amplitude = tracker.amplitude
+      let frequency = tracker.frequency
+
+      if amplitude > 0.1 {
+        self.frequencyLabel.text = String(format: "%0.2fHz", frequency)
+
+        var normalizedFreq = Float(frequency)
+        while normalizedFreq > Float(self.noteFrequencies[self.noteFrequencies.count - 1]) {
+          normalizedFreq /= 2.0
+        }
+        while normalizedFreq < Float(self.noteFrequencies[0]) {
+          normalizedFreq *= 2.0
+        }
+
+        var minDistance: Float = 10_000.0
+        var index = 0
+
+        for i in 0..<self.noteFrequencies.count {
+          let distance = fabsf(Float(self.noteFrequencies[i]) - normalizedFreq)
+          if distance < minDistance {
+            index = i
+            minDistance = distance
+          }
+        }
+        if index == self.noteFrequencies.count - 1 {
+          let distance = fabsf(Float(self.noteFrequencies[0]) - normalizedFreq / 2.0)
+          if distance < minDistance {
+            normalizedFreq /= 2.0
+            index = 0
+            minDistance = distance
+          }
+        }
+        let octave = Int(log2f(Float(frequency) / normalizedFreq))
+        self.noteNameWithSharpsLabel.text = "\(self.noteNamesWithSharps[index])\(octave)"
+        self.noteNameWithFlatsLabel.text = "\(self.noteNamesWithFlats[index])\(octave)"
+        self.totalQuantity += 1
+        if self.quantityPerNotes[self.noteNamesWithSharps[index]] == nil {
+          self.quantityPerNotes[self.noteNamesWithSharps[index]] = 1
+        } else {
+          self.quantityPerNotes[self.noteNamesWithSharps[index]]! += 1
+        }
+        if self.totalQuantity % 100 == 0 {
+          self.determineType()
+        }
+      }
+      self.amplitudeLabel.text = String(format: "%0.2f", amplitude)
+    }
+  }
+
+  // MARK: - Actions
 
   @IBAction func changeFrequency(_ sender: UISlider) {
-    mic.volume = sender.value * 1
+    mic?.volume = sender.value
   }
-  
+
   @IBAction func micSwitch(_ sender: UISwitch) {
+    guard let mic = mic else { return }
+
     if sender.isOn {
       mic.start()
     } else {
